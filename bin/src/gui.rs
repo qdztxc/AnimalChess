@@ -12,7 +12,16 @@ use sdl2::image::LoadTexture;
 use sdl2::rect::Rect;
 use sdl2::video::Window;
 use sdl2::event::Event;
-use sdl2::keyboard::Keycode;
+use sdl2::keyboard::{Keycode, Scancode};
+use sdl2::messagebox::{
+    show_message_box,
+    ButtonData,
+    ClickedButton,
+    MessageBoxButtonFlag,
+    MessageBoxFlag,
+};
+use sdl2::mouse::MouseButton;
+use sdl2::pixels::Color;
 use sdl2::EventPump;
 use std::time::Duration;
 use crate::chess::*;
@@ -44,6 +53,16 @@ pub struct Game {
     selected_chess: Option<POS>,
     selected_frame: Texture,
     movable_pos: Vec<MOVE>,
+    last_move: Option<MOVE>,
+    suppress_right_click_after_menu: bool,
+    winner_announced: bool,
+}
+
+enum MenuAction {
+    Continue,
+    NewGame,
+    Undo,
+    Quit,
 }
 
 fn get_chess_texture<T>(chess: ChessId, texture_creator: &TextureCreator<T>) -> Texture {
@@ -99,6 +118,9 @@ impl Game {
                 .expect("oos.gif"),
             selected_chess: None,
             movable_pos: Vec::new(),
+            last_move: None,
+            suppress_right_click_after_menu: false,
+            winner_announced: false,
             canvas,
             event_pump,
         };
@@ -116,6 +138,132 @@ impl Game {
             BOARD_HEIGHT,
         ).expect("set logical_size failed");
         game
+    }
+
+    fn reset_game(&mut self) {
+        *self.board.borrow_mut() = Board::new();
+        self.computer_turn = false;
+        self.selected_chess = None;
+        self.movable_pos.clear();
+        self.last_move = None;
+        self.winner_announced = false;
+    }
+
+    fn apply_undo(&mut self) {
+        let mut board = self.board.borrow_mut();
+        board.undo_move();
+        board.undo_move();
+        self.selected_chess = None;
+        self.movable_pos.clear();
+        self.last_move = None;
+        self.winner_announced = false;
+    }
+
+    fn draw_pos_outline(&mut self, pos: POS, color: Color) -> Result<(), String> {
+        let mut rect = self.get_dst_rect(pos);
+        self.canvas.set_draw_color(color);
+        for _ in 0..3 {
+            self.canvas.draw_rect(rect)?;
+            if rect.width() <= 2 || rect.height() <= 2 {
+                break;
+            }
+            rect = Rect::new(
+                rect.x() + 1,
+                rect.y() + 1,
+                rect.width() - 2,
+                rect.height() - 2,
+            );
+        }
+        Ok(())
+    }
+
+    fn draw_last_move(&mut self) -> Result<(), String> {
+        if let Some(mv) = self.last_move {
+            let src = get_src_pos(mv);
+            let dst = get_dst_pos(mv);
+            self.draw_pos_outline(src, Color::RGB(70, 170, 255))?;
+            self.draw_pos_outline(dst, Color::RGB(255, 200, 60))?;
+        }
+        Ok(())
+    }
+
+    fn show_menu(
+        &self,
+        title: &str,
+        message: &str,
+        include_continue: bool,
+        include_undo: bool,
+    ) -> Option<MenuAction> {
+        let mut buttons = vec![
+            ButtonData {
+                flags: MessageBoxButtonFlag::RETURNKEY_DEFAULT,
+                button_id: 1,
+                text: "New Game",
+            },
+        ];
+        if include_undo {
+            buttons.push(ButtonData {
+                flags: MessageBoxButtonFlag::NOTHING,
+                button_id: 4,
+                text: "Undo",
+            });
+        }
+        if include_continue {
+            buttons.push(ButtonData {
+                flags: MessageBoxButtonFlag::ESCAPEKEY_DEFAULT,
+                button_id: 2,
+                text: "Continue",
+            });
+            buttons.push(ButtonData {
+                flags: MessageBoxButtonFlag::NOTHING,
+                button_id: 3,
+                text: "Quit",
+            });
+        } else {
+            buttons.push(ButtonData {
+                flags: MessageBoxButtonFlag::ESCAPEKEY_DEFAULT,
+                button_id: 3,
+                text: "Quit",
+            });
+        }
+
+        match show_message_box(
+            MessageBoxFlag::INFORMATION,
+            &buttons,
+            title,
+            message,
+            Some(self.canvas.window()),
+            None,
+        ) {
+            Ok(ClickedButton::CustomButton(button)) => match button.button_id {
+                1 => Some(MenuAction::NewGame),
+                2 if include_continue => Some(MenuAction::Continue),
+                4 if include_undo => Some(MenuAction::Undo),
+                3 => Some(MenuAction::Quit),
+                _ => None,
+            },
+            Ok(ClickedButton::CloseButton) => {
+                if include_continue { Some(MenuAction::Continue) } else { None }
+            }
+            Err(err) => {
+                println!("show menu failed: {}", err);
+                None
+            }
+        }
+    }
+
+    fn show_game_menu(&self) -> Option<MenuAction> {
+        self.show_menu(
+            "Game Menu",
+            "N: New Game, U: Undo, M/Right Click: Menu, Esc: Quit",
+            true,
+            true,
+        )
+    }
+
+    fn show_game_over_menu(&self, win_status: RoleType) -> Option<MenuAction> {
+        let msg = format!("{:?} wins! Start a new game?", win_status);
+        self.show_menu("Game Over", &msg, false, false)
     }
 
     fn get_dst_rect(&self, pos: POS) -> Rect {
@@ -158,6 +306,7 @@ impl Game {
             }
         }
 
+        self.draw_last_move()?;
         self.process_selected_chess()?;
 
         self.canvas.present();
@@ -184,7 +333,9 @@ impl Game {
                 // may be move
                 if let Some(_) = self.movable_pos.iter().find(|&&mv| { return get_dst_pos(mv) == to_pos(&dst) }) {
                     let src = self.selected_chess.unwrap();
-                    board.move_chess(to_move(&(get_pos(src), dst)));
+                    let mv = to_move(&(get_pos(src), dst));
+                    board.move_chess(mv);
+                    self.last_move = Some(mv);
                     println!("{} dup count={} step count = {}", board.get_fen(), board.get_dup_count(), board.get_step_count());
                     self.computer_turn = ! self.computer_turn;
                 }
@@ -201,48 +352,94 @@ impl Game {
     pub fn run(&mut self) -> Result<(), String> {
         'running: loop {
             // handle event
-            let mut click_pos = (0, 0);
+            let mut click_pos = None;
             let mut undo = false;
+            let mut new_game = false;
+            let mut open_menu = false;
+
+            if self.suppress_right_click_after_menu && !self.event_pump.mouse_state().right() {
+                self.suppress_right_click_after_menu = false;
+            }
 
             for event in self.event_pump.poll_iter() {
                 match event {
                     Event::Quit {..} => { break 'running }
-                    Event::KeyDown { keycode: Some(keycode), .. } => {
-                        match keycode {
-                            Keycode::Escape => { break 'running }
-                            Keycode::U      => { undo = true; }
+                    Event::KeyDown { keycode, scancode, repeat, .. } => {
+                        if repeat { continue; }
+                        if keycode == Some(Keycode::Escape) || scancode == Some(Scancode::Escape) {
+                            break 'running;
+                        }
+                        if keycode == Some(Keycode::U) || scancode == Some(Scancode::U) {
+                            undo = true;
+                        }
+                        if keycode == Some(Keycode::N) || scancode == Some(Scancode::N) {
+                            new_game = true;
+                        }
+                        if keycode == Some(Keycode::M) || scancode == Some(Scancode::M) {
+                            open_menu = true;
+                        }
+                    }
+                    Event::MouseButtonDown { x, y, mouse_btn, .. } => {
+                        match mouse_btn {
+                            MouseButton::Left => { click_pos = Some((x, y)); }
+                            MouseButton::Right => {
+                                if !self.suppress_right_click_after_menu {
+                                    open_menu = true;
+                                }
+                            }
                             _ => {}
                         }
                     }
-                    Event::MouseButtonDown {x, y, ..} => { click_pos = (x, y); }
                     _ => {}
                 }
             }
 
-            {
-                let mut board = self.board.borrow_mut();
-                if undo {
-                    board.undo_move();
-                    board.undo_move();
-                    self.selected_chess = None;
+            if new_game {
+                self.reset_game();
+            }
+
+            if open_menu {
+                match self.show_game_menu() {
+                    Some(MenuAction::NewGame) => self.reset_game(),
+                    Some(MenuAction::Undo) => undo = true,
+                    Some(MenuAction::Quit) => break 'running,
+                    _ => {}
                 }
+                self.suppress_right_click_after_menu = true;
+                self.canvas.window_mut().raise();
+            }
+
+            if undo {
+                self.apply_undo();
             }
 
             let win_status = self.board.borrow().check_win();
             if win_status == RoleType::EMPTY {
-                self.process_click(click_pos);
+                self.winner_announced = false;
+                if let Some(pos) = click_pos {
+                    self.process_click(pos);
+                }
                 // update
                 self.render()?;
                 if self.computer_turn && self.board.borrow().check_win() == RoleType::EMPTY {
                     let mv = self.computer.get_move();
                     let mut board = self.board.borrow_mut();
                     board.move_chess(mv);
+                    self.last_move = Some(mv);
                     println!("{} dup count={} step count = {}", board.get_fen(), board.get_dup_count(), board.get_step_count());
                     self.computer_turn = ! self.computer_turn;
                 }
             } else {
                 self.render()?;
-                println!("{:?} wins!", win_status);
+                if !self.winner_announced {
+                    self.winner_announced = true;
+                    println!("{:?} wins!", win_status);
+                    match self.show_game_over_menu(win_status) {
+                        Some(MenuAction::NewGame) => self.reset_game(),
+                        Some(MenuAction::Quit) => break 'running,
+                        _ => {}
+                    }
+                }
             }
 
             // time management
