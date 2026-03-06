@@ -14,3 +14,4 @@ stacks.folded
 *.so
 push.sh
 backup.sh
+.deps/
